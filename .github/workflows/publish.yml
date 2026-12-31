@@ -31,7 +31,9 @@ jobs:
 
       - name: Let through the data file and the pictures only
         run: |
-          python3 - <<'GATE'
+          # -I: isolated. Python must not look for modules in this folder, or a file committed here under the
+          # name of a module (json.py, shutil.py…) would run as part of the gate.
+          python3 -I - <<'GATE'
           import json
           import os
           import re
