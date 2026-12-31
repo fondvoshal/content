@@ -2,7 +2,8 @@
 #
 # This repository is written by the control panel of the site. The panel's key can change files here, so this
 # workflow is the gate between "a file in the repository" and "a file on the site": it lets through the data
-# file and the pictures, and nothing else. A page, a script or any other file put here is never published.
+# file, the sign-in record of the panel and the pictures, and nothing else. A page, a script or any other file
+# put here is never published.
 # By GitHub's rules, changing a workflow file needs the separate «Workflows» permission; the key of the panel is
 # issued without it, so the gate itself is out of the key's reach.
 name: Publish content
@@ -29,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Let through the data file and the pictures only
+      - name: Let through the data file, the sign-in record and the pictures only
         run: |
           # -I: isolated. Python must not look for modules in this folder, or a file committed here under the
           # name of a module (json.py, shutil.py…) would run as part of the gate.
@@ -46,7 +47,9 @@ jobs:
           MAX_PICTURE_BYTES = 5 * 1024 * 1024
           MAX_SITE_BYTES = 900 * 1024 * 1024
           # The panel names a picture after its own contents: 24 hex digits and the kind of the picture.
-          PICTURE_NAME = re.compile(r'^[0-9a-f]{24}\.(webp|jpg|png)$')
+          PICTURE_NAME = re.compile(r'[0-9a-f]{24}\.(webp|jpg|png)')
+          BASE64 = re.compile(r'[A-Za-z0-9+/]+={0,2}')
+          FINGERPRINT = re.compile(r'[0-9a-f]{16}')
 
 
           def picture_kind(head):
@@ -61,6 +64,28 @@ jobs:
 
           def plain_file(path):
               return os.path.isfile(path) and not os.path.islink(path)
+
+
+          def sealed_key(raw):
+              # The sign-in record: the key of the panel locked with the panel's password. Fixed fields of bounded
+              # size and nothing else; whatever does not fit is not published at all.
+              try:
+                  value = json.loads(raw.decode('utf-8'))
+              except (UnicodeDecodeError, ValueError):
+                  return None
+              if not isinstance(value, dict) or set(value) != {'v', 'rounds', 'salt', 'iv', 'data', 'id'}:
+                  return None
+              if type(value['v']) is not int or value['v'] != 1:
+                  return None
+              if type(value['rounds']) is not int or not 100_000 <= value['rounds'] <= 5_000_000:
+                  return None
+              for name, low, high in (('salt', 16, 64), ('iv', 16, 32), ('data', 24, 1024)):
+                  field = value[name]
+                  if not isinstance(field, str) or not low <= len(field) <= high or not BASE64.fullmatch(field):
+                      return None
+              if not isinstance(value['id'], str) or not FINGERPRINT.fullmatch(value['id']):
+                  return None
+              return {name: value[name] for name in ('v', 'rounds', 'salt', 'iv', 'data', 'id')}
 
 
           shutil.rmtree(OUT, ignore_errors=True)
@@ -88,21 +113,30 @@ jobs:
 
           published = 0
           skipped = []
+
+          # The sign-in record, written out again from its checked fields. «null»: the panel is not set up.
+          access = None
+          if plain_file('access.json'):
+              access = sealed_key(open('access.json', 'rb').read()) if os.path.getsize('access.json') <= 4096 else None
+              if access is None:
+                  skipped.append('access.json: not a sign-in record of the panel')
+          with open(os.path.join(OUT, 'access.json'), 'w', encoding='utf-8') as out:
+              out.write((json.dumps(access, separators=(',', ':')) if access else 'null') + '\n')
           if os.path.isdir('media') and not os.path.islink('media'):
               for name in sorted(os.listdir('media')):
                   path = os.path.join('media', name)
-                  match = PICTURE_NAME.match(name)
+                  match = PICTURE_NAME.fullmatch(name)
                   if not match or not plain_file(path):
-                      skipped.append(f'{name}: not a picture saved by the panel')
+                      skipped.append(f'media/{name}: not a picture saved by the panel')
                       continue
                   size = os.path.getsize(path)
                   if size == 0 or size > MAX_PICTURE_BYTES:
-                      skipped.append(f'{name}: {size} bytes')
+                      skipped.append(f'media/{name}: {size} bytes')
                       continue
                   with open(path, 'rb') as source:
                       head = source.read(16)
                   if picture_kind(head) != match.group(1):
-                      skipped.append(f'{name}: the contents are not a {match.group(1)} picture')
+                      skipped.append(f'media/{name}: the contents are not a {match.group(1)} picture')
                       continue
                   if total + size > MAX_SITE_BYTES:
                       sys.exit('The pictures are larger than the site may be: nothing is published, the site keeps its last version')
@@ -114,9 +148,9 @@ jobs:
           with open(os.path.join(OUT, 'index.html'), 'w', encoding='utf-8') as out:
               out.write('<!doctype html>\n<meta charset="utf-8">\n<meta name="robots" content="noindex">\n<meta http-equiv="refresh" content="0; url=../">\n<title>БФ «ВОШАЛ»</title>\n')
 
-          print(f'Published: data.json ({"saved content" if text != "null" else "nothing saved yet"}), {published} pictures, {total} bytes')
+          print(f'Published: data.json ({"saved content" if text != "null" else "nothing saved yet"}), sign-in record: {"yes" if access else "no"}, {published} pictures, {total} bytes')
           for line in skipped:
-              print(f'Not published: media/{line}')
+              print(f'Not published: {line}')
           GATE
 
       - uses: actions/upload-pages-artifact@v5
