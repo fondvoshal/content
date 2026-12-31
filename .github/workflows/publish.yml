@@ -1,0 +1,136 @@
+# Publishes the content of the site of the foundation: https://fondvoshal.github.io/content/
+#
+# This repository is written by the control panel of the site. The panel's key can change files here, so this
+# workflow is the gate between "a file in the repository" and "a file on the site": it lets through the data
+# file and the pictures, and nothing else. A page, a script or any other file put here is never published.
+# By GitHub's rules, changing a workflow file needs the separate «Workflows» permission; the key of the panel is
+# issued without it, so the gate itself is out of the key's reach.
+name: Publish content
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One publication at a time; a save that arrives meanwhile waits for its turn.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Let through the data file and the pictures only
+        run: |
+          python3 - <<'GATE'
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+
+          # Built OUTSIDE the checked-out repository: nothing that is committed here can end up in it by itself.
+          OUT = os.path.join(os.environ['RUNNER_TEMP'], 'site')
+          MAX_DATA_BYTES = 1024 * 1024
+          MAX_PICTURE_BYTES = 5 * 1024 * 1024
+          MAX_SITE_BYTES = 900 * 1024 * 1024
+          # The panel names a picture after its own contents: 24 hex digits and the kind of the picture.
+          PICTURE_NAME = re.compile(r'^[0-9a-f]{24}\.(webp|jpg|png)$')
+
+
+          def picture_kind(head):
+              if head[:3] == b'\xff\xd8\xff':
+                  return 'jpg'
+              if head[:8] == b'\x89PNG\r\n\x1a\n':
+                  return 'png'
+              if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+                  return 'webp'
+              return None
+
+
+          def plain_file(path):
+              return os.path.isfile(path) and not os.path.islink(path)
+
+
+          shutil.rmtree(OUT, ignore_errors=True)
+          os.makedirs(os.path.join(OUT, 'media'))
+          total = 0
+
+          # The data file: written out again from what was read, so only JSON can reach the site.
+          if plain_file('data.json'):
+              raw = open('data.json', 'rb').read()
+              if len(raw) > MAX_DATA_BYTES:
+                  sys.exit('data.json is larger than 1 MB: nothing is published, the site keeps its last version')
+              try:
+                  value = json.loads(raw.decode('utf-8'))
+              except (UnicodeDecodeError, ValueError) as problem:
+                  sys.exit(f'data.json is not valid JSON ({problem}): nothing is published, the site keeps its last version')
+              if not isinstance(value, dict):
+                  sys.exit('data.json is not an object: nothing is published, the site keeps its last version')
+              text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+          else:
+              # Nothing saved in the panel yet (or everything was reset): the site shows its built-in content.
+              text = 'null'
+          with open(os.path.join(OUT, 'data.json'), 'w', encoding='utf-8') as out:
+              out.write(text + '\n')
+          total += len(text.encode('utf-8'))
+
+          published = 0
+          skipped = []
+          if os.path.isdir('media') and not os.path.islink('media'):
+              for name in sorted(os.listdir('media')):
+                  path = os.path.join('media', name)
+                  match = PICTURE_NAME.match(name)
+                  if not match or not plain_file(path):
+                      skipped.append(f'{name}: not a picture saved by the panel')
+                      continue
+                  size = os.path.getsize(path)
+                  if size == 0 or size > MAX_PICTURE_BYTES:
+                      skipped.append(f'{name}: {size} bytes')
+                      continue
+                  with open(path, 'rb') as source:
+                      head = source.read(16)
+                  if picture_kind(head) != match.group(1):
+                      skipped.append(f'{name}: the contents are not a {match.group(1)} picture')
+                      continue
+                  if total + size > MAX_SITE_BYTES:
+                      sys.exit('The pictures are larger than the site may be: nothing is published, the site keeps its last version')
+                  shutil.copyfile(path, os.path.join(OUT, 'media', name))
+                  total += size
+                  published += 1
+
+          # Someone who opens the folder itself is sent to the site.
+          with open(os.path.join(OUT, 'index.html'), 'w', encoding='utf-8') as out:
+              out.write('<!doctype html>\n<meta charset="utf-8">\n<meta name="robots" content="noindex">\n<meta http-equiv="refresh" content="0; url=../">\n<title>БФ «ВОШАЛ»</title>\n')
+
+          print(f'Published: data.json ({"saved content" if text != "null" else "nothing saved yet"}), {published} pictures, {total} bytes')
+          for line in skipped:
+              print(f'Not published: media/{line}')
+          GATE
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
